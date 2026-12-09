@@ -1,0 +1,100 @@
+name: Build MXC v1.2.0 (local-only telemetry routing)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-mxc.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mxc-source-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Fetch Microsoft public source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch v1.2.0 https://github.com/microsoft/mxc.git mxc
+          if ($LASTEXITCODE -ne 0) { throw 'Source clone failed' }
+          $actual = (git -C mxc rev-parse HEAD).Trim()
+          if ($actual -ne 'd666552e8d88074f337ac522973341221f5f15cb') { throw "Unexpected source commit: $actual" }
+          Write-Host "SOURCE_COMMIT: $actual"
+
+      - name: Build from pinned source
+        shell: pwsh
+        working-directory: mxc/src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.93 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          rustup target add x86_64-pc-windows-msvc --toolchain 1.93
+          if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
+          @'
+          import os
+          import json
+          import subprocess
+
+          env = os.environ.copy()
+          for k in ("MXC_TELEMETRY_PROVIDER_GROUP_GUID", "MXC_TELEMETRY_CORE_PROVIDER_GROUP_GUID", "MXC_TELEMETRY_TEST_KEYWORDS"):
+              env.pop(k, None)
+          env["MXC_TELEMETRY_COMPONENT_PATH"] = ""
+          metadata = json.loads(subprocess.check_output(["cargo", "+1.93", "metadata", "--locked", "--no-deps", "--format-version", "1"], env=env))
+          matches = [p["name"] for p in metadata["packages"] if any(t["name"] == "wxc-exec" and "bin" in t["kind"] for t in p["targets"])]
+          if len(matches) != 1:
+              raise RuntimeError("Unexpected wxc-exec target count: " + str(matches))
+          print("PACKAGE: " + matches[0], flush=True)
+          print("TELEMETRY_ROUTING_REQUEST: DISABLED", flush=True)
+          subprocess.run(["cargo", "+1.93", "build", "--locked", "--release", "--package", matches[0], "--bin", "wxc-exec", "--target", "x86_64-pc-windows-msvc"], env=env, check=True)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+
+      - name: Package binary, licensing and provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'mxc/src/target/x86_64-pc-windows-msvc/release/wxc-exec.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Binary missing' }
+          New-Item -ItemType Directory -Path output | Out-Null
+          Copy-Item -LiteralPath $exe -Destination output/wxc-exec.exe
+          $licenses = @(Get-ChildItem -LiteralPath mxc -File | Where-Object { $_.Name -match '^(LICENSE|NOTICE|THIRD.PARTY)' })
+          if (-not ($licenses | Where-Object { $_.Name -match '^LICENSE' })) { throw 'Upstream license missing' }
+          foreach ($file in $licenses) { Copy-Item -LiteralPath $file.FullName -Destination output }
+          $providers = @(Get-ChildItem -LiteralPath mxc/src/target -Filter provider_def.rs -Recurse -File)
+          $i = 0
+          foreach ($provider in $providers) {
+            $i++
+            Copy-Item -LiteralPath $provider.FullName -Destination "output/provider-$i.rs"
+          }
+          $manifest = [ordered]@{
+            Product = 'Microsoft MXC'
+            Version = '1.2.0'
+            SourceCommit = (git -C mxc rev-parse HEAD).Trim()
+            Architecture = 'x86_64-pc-windows-msvc'
+            Rust = (rustc +1.93 --version | Out-String).Trim()
+            TelemetryComponentPath = ''
+            TelemetryRouting = 'DISABLED_REQUESTED'
+            ProviderEvidenceFiles = $providers.Count
+            SHA256 = (Get-FileHash output/wxc-exec.exe -Algorithm SHA256).Hash
+            RuntimeValidation = 'PENDING'
+            Signature = 'UNSIGNED_SOURCE_BUILD'
+          }
+          $manifest | ConvertTo-Json | Set-Content output/build-manifest.json -Encoding utf8
+          Write-Host "EXE_SHA256: $($manifest.SHA256)"
+          Write-Host 'COMPILATION: PASS'
+
+      - name: Upload short-lived artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mxc-v1.2.0-local-x64
+          path: output/
+          retention-days: 1
+          if-no-files-found: error
